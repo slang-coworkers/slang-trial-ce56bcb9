@@ -216,6 +216,7 @@ public:
 
     void parseSourceFile(ContainerDecl* parentDecl);
     Decl* ParseStruct();
+    Decl* ParseHLSLClass();
     ClassDecl* ParseClass();
     Decl* ParseGLSLInterfaceBlock();
     Stmt* ParseStatement(
@@ -3620,7 +3621,12 @@ static TypeSpec _parseSimpleTypeSpec(Parser* parser)
     }
     else if (parser->LookAheadToken("class"))
     {
-        auto decl = parser->ParseClass();
+        // An HLSL `class` declares a value type, which we parse with the
+        // struct syntax and represent as an `HLSLClassDecl`. Slang's own
+        // `class` stays a reference-type `ClassDecl`.
+        auto decl = parser->getSourceLanguage() == SourceLanguage::HLSL
+                        ? parser->ParseHLSLClass()
+                        : (Decl*)parser->ParseClass();
         typeSpec.decl = decl;
         typeSpec.expr = createDeclRefType(parser, decl);
         return typeSpec;
@@ -5511,6 +5517,7 @@ static bool shouldDeclBeCheckedForNestingValidity(ASTNodeType declType)
     {
     case ASTNodeType::ExtensionDecl:
     case ASTNodeType::StructDecl:
+    case ASTNodeType::HLSLClassDecl:
     case ASTNodeType::ClassDecl:
     case ASTNodeType::GLSLInterfaceBlockDecl:
     case ASTNodeType::EnumDecl:
@@ -5567,6 +5574,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
         case ASTNodeType::VarDecl:
         case ASTNodeType::LetDecl:
         case ASTNodeType::StructDecl:
+        case ASTNodeType::HLSLClassDecl:
         case ASTNodeType::ClassDecl:
         case ASTNodeType::EnumDecl:
         case ASTNodeType::GenericDecl:
@@ -5576,6 +5584,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
             return false;
         }
     case ASTNodeType::StructDecl:
+    case ASTNodeType::HLSLClassDecl:
     case ASTNodeType::ClassDecl:
     case ASTNodeType::EnumDecl:
         switch (declType)
@@ -5588,6 +5597,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
         case ASTNodeType::VarDecl:
         case ASTNodeType::LetDecl:
         case ASTNodeType::StructDecl:
+        case ASTNodeType::HLSLClassDecl:
         case ASTNodeType::ClassDecl:
         case ASTNodeType::EnumDecl:
         case ASTNodeType::EnumCaseDecl:
@@ -5638,6 +5648,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
         case ASTNodeType::VarDecl:
         case ASTNodeType::LetDecl:
         case ASTNodeType::StructDecl:
+        case ASTNodeType::HLSLClassDecl:
         case ASTNodeType::ClassDecl:
         case ASTNodeType::EnumDecl:
         case ASTNodeType::GenericDecl:
@@ -5682,6 +5693,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
         case ASTNodeType::SubscriptDecl:
         case ASTNodeType::PropertyDecl:
         case ASTNodeType::StructDecl:
+        case ASTNodeType::HLSLClassDecl:
         case ASTNodeType::ClassDecl:
         case ASTNodeType::EnumDecl:
         case ASTNodeType::InterfaceDecl:
@@ -5695,6 +5707,7 @@ static bool isDeclAllowed(bool languageServer, ASTNodeType parentType, ASTNodeTy
         switch (declType)
         {
         case ASTNodeType::StructDecl:
+        case ASTNodeType::HLSLClassDecl:
         case ASTNodeType::ClassDecl:
         case ASTNodeType::EnumDecl:
         case ASTNodeType::InterfaceDecl:
@@ -6611,23 +6624,32 @@ void Parser::parseSourceFile(ContainerDecl* program)
     currentScope = nullptr;
 }
 
-Decl* Parser::ParseStruct()
+// Parse a struct-like aggregate type declaration: `keyword Name <...> : Bases { ... };`.
+//
+// The `T` type parameter selects the AST node to create, so that the same
+// parsing logic can construct distinct nodes for the constructs that share
+// this syntax. Slang's `struct` creates a `StructDecl`; the HLSL dialect
+// also spells its value-type aggregate declaration with the `class` keyword,
+// and routes through this function with `HLSLClassDecl` (a `StructDecl`
+// subclass) and the `class` keyword.
+template<typename T>
+static Decl* parseStructLikeDecl(Parser* parser, const char* keyword)
 {
-    StructDecl* rs = astBuilder->create<StructDecl>();
-    ReadToken("struct");
-    FillPosition(rs);
+    T* rs = parser->astBuilder->create<T>();
+    parser->ReadToken(keyword);
+    parser->FillPosition(rs);
 
-    if (LookAheadToken(TokenType::LBracket))
+    if (parser->LookAheadToken(TokenType::LBracket))
     {
-        if (currentModule->languageVersion >= SLANG_LANGUAGE_VERSION_2026)
+        if (parser->currentModule->languageVersion >= SLANG_LANGUAGE_VERSION_2026)
         {
-            sink->diagnose(
-                Diagnostics::InvalidBracketAttributesPlacement{.location = tokenReader.peekLoc()});
+            parser->sink->diagnose(Diagnostics::InvalidBracketAttributesPlacement{
+                .location = parser->tokenReader.peekLoc()});
         }
-        else if (currentModule->languageVersion >= SLANG_LANGUAGE_VERSION_2025)
+        else if (parser->currentModule->languageVersion >= SLANG_LANGUAGE_VERSION_2025)
         {
-            sink->diagnose(Diagnostics::DeprecatedBracketAttributesPlacement{
-                .location = tokenReader.peekLoc()});
+            parser->sink->diagnose(Diagnostics::DeprecatedBracketAttributesPlacement{
+                .location = parser->tokenReader.peekLoc()});
         }
         // note: no diagnostics before Slang version 2025
 
@@ -6635,51 +6657,65 @@ Decl* Parser::ParseStruct()
 
         // Even if this syntax is now removed in Slang 2026, we'll still parse
         // it to keep the diagnostics output sane.
-        ParseSquareBracketAttributes(this, &modifierLink);
+        ParseSquareBracketAttributes(parser, &modifierLink);
     }
 
     // Skip completion request token to prevent producing a type named completion request.
-    AdvanceIf(this, TokenType::CompletionRequest);
+    AdvanceIf(parser, TokenType::CompletionRequest);
 
-    if (LookAheadToken(TokenType::Identifier))
+    if (parser->LookAheadToken(TokenType::Identifier))
     {
-        rs->nameAndLoc = expectIdentifier(this);
+        rs->nameAndLoc = expectIdentifier(parser);
     }
     else
     {
-        rs->nameAndLoc.name = generateName(this);
+        rs->nameAndLoc.name = generateName(parser);
         rs->nameAndLoc.loc = rs->loc;
     }
     return parseOptGenericDecl(
-        this,
+        parser,
         [&](GenericDecl* genericParent)
         {
             // We allow for an inheritance clause on a `struct`
             // so that it can conform to interfaces.
-            parseOptionalInheritanceClause(this, rs);
-            if (AdvanceIf(this, TokenType::OpAssign))
+            parseOptionalInheritanceClause(parser, rs);
+            if (AdvanceIf(parser, TokenType::OpAssign))
             {
-                rs->aliasedType = ParseTypeExp();
-                PushScope(rs);
-                PopScope();
-                if (!LookAheadToken(TokenType::Semicolon))
+                rs->aliasedType = parser->ParseTypeExp();
+                parser->PushScope(rs);
+                parser->PopScope();
+                if (!parser->LookAheadToken(TokenType::Semicolon))
                 {
-                    this->diagnose(Diagnostics::UnexpectedTokenExpectedTokenType{
-                        .actualToken = TokenTypeToString(this->tokenReader.peekToken().type),
+                    parser->diagnose(Diagnostics::UnexpectedTokenExpectedTokenType{
+                        .actualToken = TokenTypeToString(parser->tokenReader.peekToken().type),
                         .expectedToken = "';'",
-                        .location = this->tokenReader.peekToken().loc});
+                        .location = parser->tokenReader.peekToken().loc});
                 }
                 return rs;
             }
-            if (LookAheadToken(TokenType::Semicolon))
+            if (parser->LookAheadToken(TokenType::Semicolon))
             {
                 rs->hasBody = false;
                 return rs;
             }
-            maybeParseGenericConstraints(this, genericParent);
-            parseDeclBody(this, rs);
+            maybeParseGenericConstraints(parser, genericParent);
+            parseDeclBody(parser, rs);
             return rs;
         });
+}
+
+Decl* Parser::ParseStruct()
+{
+    return parseStructLikeDecl<StructDecl>(this, "struct");
+}
+
+// Parse an HLSL `class` declaration. HLSL treats `class` as a value type
+// like `struct` (not as a reference type like Slang's `class`), so we parse
+// it with the struct syntax and record the construct in the distinct
+// `HLSLClassDecl` node. See `HLSLClassDecl` in slang-ast-decl.h.
+Decl* Parser::ParseHLSLClass()
+{
+    return parseStructLikeDecl<HLSLClassDecl>(this, "class");
 }
 
 ClassDecl* Parser::ParseClass()

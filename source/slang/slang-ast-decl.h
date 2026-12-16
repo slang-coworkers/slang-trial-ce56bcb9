@@ -456,6 +456,19 @@ class StructDecl : public AggTypeDecl
     Slang::HashSet<VarDeclBase*> m_membersVisibleInCtor;
 };
 
+// HLSL spells its value-type aggregate declaration with the `class` keyword.
+// In HLSL, `class` is a value type like `struct` (DXC treats members and
+// base classes as public for both spellings), unlike Slang's `class`,
+// which declares a reference type. Parsing an HLSL `class` therefore
+// produces this dedicated node, derived from `StructDecl` so that it flows
+// through the existing struct semantic checking and IR lowering unchanged,
+// while still recording which construct the programmer wrote.
+FIDDLE()
+class HLSLClassDecl : public StructDecl
+{
+    FIDDLE(...)
+};
+
 FIDDLE()
 class SynthesizedStructDecl : public AggTypeDecl
 {
