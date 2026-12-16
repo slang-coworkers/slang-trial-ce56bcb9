@@ -235,6 +235,9 @@ void printDiagnosticArg(StringBuilder& sb, ASTNodeType nodeType)
     case ASTNodeType::StructDecl:
         sb << "struct";
         break;
+    case ASTNodeType::HLSLClassDecl:
+        sb << "class";
+        break;
     case ASTNodeType::ClassDecl:
         sb << "class";
         break;
